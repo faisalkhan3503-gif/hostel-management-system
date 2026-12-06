@@ -1,0 +1,162 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isOwner() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    function incoming() { return request.resource.data; }
+    function onlyChanges(keys) {
+      return incoming().diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    function validDate(s) { return s is string && s.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'); }
+    function reqStr(s, min, max) { return s is string && s.size() >= min && s.size() <= max; }
+    function bedPath(id) { return /databases/$(database)/documents/beds/$(id); }
+    function okStatusMove(a, b) {
+      return (a == 'Applied' && b == 'Allocated')
+        || (a == 'Allocated' && (b == 'Allocated' || b == 'Active' || b == 'Left'))
+        || (a == 'Active' && (b == 'Active' || b == 'Left'))
+        || (a == 'Left' && b == 'Allocated');
+    }
+
+    // Roles live here. Nobody can write this collection from the app,
+    // so nobody can grant themselves a role. Create entries in the console.
+    match /admins/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /students/{id} {
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && incoming().keys().hasOnly(['studentId','name','university','phone','guardianName','guardianPhone','idNumber','status','currentAllocationId','currentBedId','createdAt'])
+        && incoming().studentId == id
+        && id.matches('^[A-Za-z0-9-]{3,20}$')
+        && reqStr(incoming().name, 2, 100)
+        && reqStr(incoming().university, 2, 100)
+        && reqStr(incoming().phone, 4, 100)
+        && reqStr(incoming().guardianPhone, 4, 100)
+        && reqStr(incoming().idNumber, 4, 100)
+        && incoming().guardianName is string
+        && incoming().status == 'Applied'
+        && incoming().currentAllocationId == null
+        && incoming().currentBedId == null
+        && incoming().createdAt == request.time;
+      allow update: if isOwner()
+        && onlyChanges(['status','currentAllocationId','currentBedId'])
+        && okStatusMove(resource.data.status, incoming().status)
+        && (incoming().status != 'Left' || incoming().currentAllocationId == null);
+      allow delete: if false;
+    }
+
+    // Lock document: its ID is the sanitized ID number, so a second student
+    // with the same ID number makes the whole batch fail.
+    match /idNumbers/{key} {
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && incoming().keys().hasOnly(['studentId'])
+        && existsAfter(/databases/$(database)/documents/students/$(incoming().studentId));
+      allow update, delete: if false;
+    }
+
+    match /rooms/{id} {
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && id.matches('^[1-3]0[1-4]$')
+        && incoming().keys().hasOnly(['floor','number','monthlyRent','underMaintenance'])
+        && incoming().floor is number
+        && incoming().monthlyRent is number && incoming().monthlyRent > 0
+        && incoming().underMaintenance == false;
+      allow update: if isOwner()
+        && onlyChanges(['monthlyRent','underMaintenance'])
+        && incoming().monthlyRent is number && incoming().monthlyRent > 0
+        && incoming().underMaintenance is bool;
+      allow delete: if false;
+    }
+
+    match /beds/{id} {
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && id.matches('^[1-3]0[1-4]-[ABC]$')
+        && incoming().keys().hasOnly(['roomId','floor','label','active','bookings'])
+        && incoming().bookings.size() == 0
+        && incoming().active == true;
+      allow update: if isOwner()
+        && onlyChanges(['bookings','active'])
+        && incoming().bookings is list
+        && incoming().active is bool;
+      allow delete: if false;
+    }
+
+    match /allocations/{id} {
+      allow read: if isOwner();
+      // An allocation can only be created together with the matching
+      // booking entry on its bed (same transaction).
+      allow create: if isOwner()
+        && incoming().keys().hasOnly(['studentId','studentName','bedId','roomId','start','end','monthlyRent','deposit','status','depositRefunded','createdAt'])
+        && exists(/databases/$(database)/documents/students/$(incoming().studentId))
+        && validDate(incoming().start) && validDate(incoming().end)
+        && incoming().end > incoming().start
+        && incoming().monthlyRent is number && incoming().monthlyRent > 0
+        && incoming().deposit is number && incoming().deposit >= 0
+        && incoming().status == 'open'
+        && incoming().depositRefunded == false
+        && incoming().createdAt == request.time
+        && getAfter(bedPath(incoming().bedId)).data.bookings.size()
+           == get(bedPath(incoming().bedId)).data.bookings.size() + 1;
+      // Allocations are closed, never erased. A deposit can be refunded once.
+      allow update: if isOwner()
+        && onlyChanges(['status','end','depositRefunded','closeReason'])
+        && resource.data.status == 'open'
+        && incoming().status == 'closed'
+        && validDate(incoming().end) && incoming().end >= resource.data.start
+        && (resource.data.depositRefunded == false || incoming().depositRefunded == true);
+      allow delete: if false;
+    }
+
+    // Append-only ledger: no updates, no deletes. Mistakes are fixed with a
+    // reversal whose ID is rev-<paymentId>, so a payment reverses only once.
+    match /payments/{id} {
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && incoming().keys().hasOnly(['studentId','allocationId','type','amount','method','date','note','reverses','reversesType','createdAt'])
+        && incoming().keys().hasAll(['studentId','allocationId','type','amount','method','date','createdAt'])
+        && incoming().type in ['deposit','rent','refund','reversal']
+        && incoming().amount is number && incoming().amount > 0
+        && validDate(incoming().date)
+        && incoming().createdAt == request.time
+        && get(/databases/$(database)/documents/allocations/$(incoming().allocationId)).data.studentId == incoming().studentId
+        && (incoming().type == 'reversal'
+            ? (id == 'rev-' + incoming().reverses && incoming().reversesType in ['deposit','rent'])
+            : !incoming().keys().hasAny(['reverses','reversesType']));
+      allow update, delete: if false;
+    }
+
+    match /complaints/{id} {
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && incoming().keys().hasOnly(['studentId','text','status','createdAt'])
+        && reqStr(incoming().text, 3, 500)
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time;
+      allow update: if isOwner()
+        && onlyChanges(['status'])
+        && incoming().status in ['open','resolved'];
+      allow delete: if false;
+    }
+
+    match /auditLog/{id} {
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && incoming().keys().hasOnly(['action','ref','detail','by','at'])
+        && incoming().by == request.auth.uid
+        && incoming().at == request.time;
+      allow update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
